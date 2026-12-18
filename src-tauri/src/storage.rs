@@ -51,6 +51,8 @@ pub struct TransferRec {
     pub cur_bytes: u64,
     #[serde(skip)]
     pub speed: f64,
+    #[serde(skip)]
+    pub current: String,
 }
 
 impl TransferRec {
@@ -90,6 +92,9 @@ pub struct Persist {
     /// ограничение скорости, байт/с (0 = без ограничения)
     #[serde(default)]
     pub speed_limit: u64,
+    /// сколько файлов хэшировать одновременно (0 = по умолчанию)
+    #[serde(default)]
+    pub hash_threads: usize,
     #[serde(default)]
     pub transfers: Vec<TransferRec>,
     #[serde(default)]

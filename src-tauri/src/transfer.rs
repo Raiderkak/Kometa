@@ -15,7 +15,7 @@ use std::{
 use anyhow::{anyhow, Context, Result};
 use bytes::Bytes;
 use futures_lite::StreamExt;
-use iroh::{endpoint::presets, protocol::Router, Endpoint, SecretKey};
+use iroh::{address_lookup::memory::MemoryLookup, endpoint::presets, protocol::Router, Endpoint, SecretKey};
 use iroh_blobs::{
     api::{
         blobs::{AddPathOptions, ExportMode, ExportOptions, ImportMode},
@@ -35,11 +35,12 @@ use crate::{
     sys,
 };
 
-const MAX_RETRIES: u32 = 10;
+const MAX_RETRIES: u32 = 200; // при паузах до 30 с это больше полутора часов обрыва
 
 // ================= состояние =================
 
 pub struct Node {
+    lookup: MemoryLookup,
     endpoint: Endpoint,
     store: FsStore,
     _router: Router,
@@ -56,6 +57,7 @@ pub struct AppState {
     data: Mutex<Persist>,
     tasks: Mutex<HashMap<String, JoinHandle<()>>>,
     offers: Mutex<HashMap<String, Offer>>,
+    share_awake: Mutex<Option<sys::AwakeGuard>>,
     pub startup: Mutex<Vec<String>>,
 }
 
@@ -74,6 +76,7 @@ impl AppState {
             data: Mutex::new(data),
             tasks: Mutex::new(HashMap::new()),
             offers: Mutex::new(HashMap::new()),
+            share_awake: Mutex::new(None),
             startup: Mutex::new(std::env::args().skip(1).collect()),
         }
     }
@@ -82,8 +85,11 @@ impl AppState {
         self.node
             .get_or_try_init(|| async {
                 let key = load_or_create_key(&self.dir)?;
+                // адреса из ссылок кладём прямо сюда, чтобы не ждать DNS-справочник
+                let lookup = MemoryLookup::new();
                 let endpoint = Endpoint::builder(presets::N0)
                     .secret_key(key)
+                    .address_lookup(lookup.clone())
                     .bind()
                     .await?;
                 let blobs_dir = self.dir.join("blobs");
@@ -94,6 +100,7 @@ impl AppState {
                     .accept(iroh_blobs::ALPN, blobs)
                     .spawn();
                 Ok::<Node, anyhow::Error>(Node {
+                    lookup,
                     endpoint,
                     store,
                     _router: router,
@@ -147,6 +154,7 @@ pub struct TransferView {
     error: Option<String>,
     dest: String,
     started: u64,
+    current: String,
 }
 
 fn to_view(t: &TransferRec) -> TransferView {
@@ -170,6 +178,7 @@ fn to_view(t: &TransferRec) -> TransferView {
         error: t.error.clone(),
         dest: t.dest_dir.clone(),
         started: t.started,
+        current: t.current.clone(),
     }
 }
 
@@ -192,6 +201,8 @@ struct HashProgress {
     done: usize,
     total: usize,
     name: String,
+    bytes_done: u64,
+    bytes_total: u64,
 }
 
 fn emit_rec(app: &AppHandle, st: &AppState, id: &str) {
@@ -412,41 +423,55 @@ async fn prepare_inner(app: &AppHandle, st: &AppState, paths: Vec<String>) -> Re
 
     // 2. посчитать хэши, не копируя файлы (ImportMode::TryReference)
     let total_files = files.len();
-    let mut items = Vec::with_capacity(total_files);
+    let total_bytes: u64 = files.iter().map(|f| f.2).sum();
+    let conc = {
+        let c = st.data.lock().unwrap().hash_threads;
+        if c == 0 {
+            4
+        } else {
+            c.min(16)
+        }
+    };
+
+    // несколько файлов хэшируются одновременно, результаты приходят по порядку
+    let store = &node.store;
+    let mut results = futures_util::StreamExt::buffered(
+        futures_util::stream::iter(files.into_iter().map(|(abs, rel, size)| async move {
+            let tag = store
+                .add_path_with_opts(AddPathOptions {
+                    path: abs,
+                    mode: ImportMode::TryReference,
+                    format: BlobFormat::Raw,
+                })
+                .await
+                .with_context(|| format!("Не удалось прочитать {rel}"))?;
+            Ok::<Item, anyhow::Error>(Item {
+                path: rel,
+                size,
+                hash: tag.hash.to_string(),
+            })
+        })),
+        conc,
+    );
+
+    let mut items: Vec<Item> = Vec::with_capacity(total_files);
     let mut total = 0u64;
-    for (i, (abs, rel, size)) in files.into_iter().enumerate() {
+    while let Some(res) = results.next().await {
+        let item = res?;
+        total += item.size;
         let _ = app.emit(
             "hash-progress",
             HashProgress {
-                done: i,
+                done: items.len() + 1,
                 total: total_files,
-                name: rel.clone(),
+                name: item.path.clone(),
+                bytes_done: total,
+                bytes_total: total_bytes,
             },
         );
-        let tag = node
-            .store
-            .add_path_with_opts(AddPathOptions {
-                path: abs,
-                mode: ImportMode::TryReference,
-                format: BlobFormat::Raw,
-            })
-            .await
-            .with_context(|| format!("Не удалось прочитать {rel}"))?;
-        total += size;
-        items.push(Item {
-            path: rel,
-            size,
-            hash: tag.hash.to_string(),
-        });
+        items.push(item);
     }
-    let _ = app.emit(
-        "hash-progress",
-        HashProgress {
-            done: total_files,
-            total: total_files,
-            name: String::new(),
-        },
-    );
+    drop(results);
 
     // 3. манифест
     let root = if roots.len() == 1 {
@@ -479,6 +504,11 @@ async fn prepare_inner(app: &AppHandle, st: &AppState, paths: Vec<String>) -> Re
     };
     st.data.lock().unwrap().shares.insert(0, share.clone());
     st.persist();
+    // пока ссылка активна, ПК отправителя не должен уходить в сон
+    st.share_awake
+        .lock()
+        .unwrap()
+        .get_or_insert_with(sys::AwakeGuard::new);
     Ok(share)
 }
 
@@ -489,8 +519,15 @@ pub fn list_shares(state: State<'_, AppState>) -> Vec<ShareView> {
 
 #[tauri::command]
 pub fn stop_share(state: State<'_, AppState>, id: String) {
-    state.data.lock().unwrap().shares.retain(|s| s.id != id);
+    let empty = {
+        let mut d = state.data.lock().unwrap();
+        d.shares.retain(|s| s.id != id);
+        d.shares.is_empty()
+    };
     state.persist();
+    if empty {
+        *state.share_awake.lock().unwrap() = None;
+    }
 }
 
 // ================= приём: предложение =================
@@ -506,6 +543,7 @@ async fn fetch_offer_inner(st: &AppState, link: String) -> Result<OfferView> {
         .parse()
         .map_err(|e| anyhow!("Неверная ссылка: {e}"))?;
     let node = st.node().await?;
+    node.lookup.add_endpoint_info(ticket.addr().clone());
 
     let downloader = node.store.downloader(&node.endpoint);
     tokio::time::timeout(
@@ -513,7 +551,7 @@ async fn fetch_offer_inner(st: &AppState, link: String) -> Result<OfferView> {
         downloader.download(ticket.hash(), Some(ticket.addr().id)),
     )
     .await
-    .map_err(|_| anyhow!("Отправитель не отвечает. Kometa у него должна быть открыта"))??;
+    .map_err(|_| anyhow!("Отправитель не отвечает за 60 секунд. Проверьте, что Kometa у него открыта и интернет есть у обоих"))??;
 
     let bytes = node.store.get_bytes(ticket.hash()).await?;
     let mut m: Manifest =
@@ -620,6 +658,19 @@ fn accept_inner(
         }
     }
 
+    // файл сначала скачивается в хранилище приложения (обычно диск C:), потом переносится
+    // в папку назначения, поэтому на диске хранилища должно поместиться хотя бы самый большой файл
+    let biggest = offer.manifest.items.iter().map(|i| i.size).max().unwrap_or(0);
+    if let Some(free) = sys::free_space(&st.dir) {
+        if biggest > free {
+            return Err(anyhow!(
+                "На диске приложения (обычно C:) не хватает места для самого большого файла: нужно {:.1} ГБ, свободно {:.1} ГБ",
+                biggest as f64 / 1e9,
+                free as f64 / 1e9
+            ));
+        }
+    }
+
     // итоговые пути: корневые имена делаем уникальными, чтобы ничего не перезаписать
     let mut taken = Vec::new();
     let mut map: HashMap<String, String> = HashMap::new();
@@ -663,6 +714,7 @@ fn accept_inner(
             started: storage::now_secs(),
             cur_bytes: 0,
             speed: 0.0,
+            current: String::new(),
         });
     }
     st.persist();
@@ -752,6 +804,7 @@ async fn run_inner(app: &AppHandle, st: &AppState, id: &str) -> Result<()> {
 
     let ticket: BlobTicket = ticket_str.parse().map_err(|e| anyhow!("{e}"))?;
     let provider = ticket.addr().id;
+    node.lookup.add_endpoint_info(ticket.addr().clone());
 
     for d in &dest_dirs {
         tokio::fs::create_dir_all(Path::new(&dest_dir).join(d)).await?;
@@ -768,6 +821,8 @@ async fn run_inner(app: &AppHandle, st: &AppState, id: &str) -> Result<()> {
             continue;
         }
         let hash: Hash = item.hash.parse().map_err(|_| anyhow!("Повреждён хэш"))?;
+        st.with_rec(id, |r| r.current = item.path.clone());
+        emit_rec(app, st, id);
         let already_local = node.store.has(hash).await.unwrap_or(false);
 
         let mut attempt = 0u32;
@@ -848,7 +903,12 @@ async fn download_file(
         let mut base: Option<u64> = None;
         let mut throttled = false;
 
-        while let Some(item) = stream.next().await {
+        loop {
+            let next = match tokio::time::timeout(Duration::from_secs(60), stream.next()).await {
+                Ok(v) => v,
+                Err(_) => return Err(anyhow!("Нет данных от отправителя 60 секунд")),
+            };
+            let Some(item) = next else { break };
             match item {
                 DownloadProgressItem::Progress(b) => {
                     let b = b.min(size);
@@ -989,17 +1049,26 @@ pub fn remove_trusted(state: State<'_, AppState>, id: String) {
 #[derive(Serialize)]
 pub struct Settings {
     speed_limit: u64,
+    hash_threads: usize,
 }
 
 #[tauri::command]
 pub fn get_settings(state: State<'_, AppState>) -> Settings {
+    let d = state.data.lock().unwrap();
     Settings {
-        speed_limit: state.data.lock().unwrap().speed_limit,
+        speed_limit: d.speed_limit,
+        hash_threads: if d.hash_threads == 0 { 4 } else { d.hash_threads },
     }
 }
 
 #[tauri::command]
 pub fn set_speed_limit(state: State<'_, AppState>, bytes_per_sec: u64) {
     state.data.lock().unwrap().speed_limit = bytes_per_sec;
+    state.persist();
+}
+
+#[tauri::command]
+pub fn set_hash_threads(state: State<'_, AppState>, n: usize) {
+    state.data.lock().unwrap().hash_threads = n.clamp(1, 16);
     state.persist();
 }

@@ -37,6 +37,7 @@ type TView = {
   error: string | null;
   dest: string;
   started: number;
+  current: string;
 };
 type Trusted = { id: string; name: string };
 
@@ -78,7 +79,7 @@ export default function App() {
 
   // отправка
   const [shares, setShares] = useState<Share[]>([]);
-  const [hashing, setHashing] = useState<{ done: number; total: number } | null>(null);
+  const [hashing, setHashing] = useState<{ done: number; total: number; bytes_done: number; bytes_total: number } | null>(null);
   const [sendErr, setSendErr] = useState("");
   const [copiedId, setCopiedId] = useState("");
   const [qrId, setQrId] = useState("");
@@ -91,12 +92,31 @@ export default function App() {
   const [destDir, setDestDir] = useState("");
   const [trust, setTrust] = useState(false);
   const [clip, setClip] = useState("");
+  const [elapsed, setElapsed] = useState(0);
+  const reqToken = useRef(0);
+  const [askFolder, setAskFolder] = useState(() => localStorage.getItem("askFolder") !== "0");
   const seenClip = useRef("");
 
   // передачи
   const [transfers, setTransfers] = useState<TView[]>([]);
   const [trusted, setTrusted] = useState<Trusted[]>([]);
   const [limit, setLimit] = useState(0);
+  const [hashThreads, setHashThreads] = useState(4);
+
+  useEffect(() => {
+    localStorage.setItem("askFolder", askFolder ? "1" : "0");
+  }, [askFolder]);
+
+  // секундомер ожидания соединения
+  useEffect(() => {
+    if (!checking) {
+      setElapsed(0);
+      return;
+    }
+    const t0 = Date.now();
+    const id = window.setInterval(() => setElapsed(Math.floor((Date.now() - t0) / 1000)), 500);
+    return () => window.clearInterval(id);
+  }, [checking]);
 
   // тема и язык
   useEffect(() => {
@@ -119,8 +139,11 @@ export default function App() {
   useEffect(() => {
     invoke<AppInfo>("app_info").then(setInfo).catch(() => {});
     invoke<Share[]>("list_shares").then(setShares).catch(() => {});
-    invoke<{ speed_limit: number }>("get_settings")
-      .then((x) => setLimit(x.speed_limit))
+    invoke<{ speed_limit: number; hash_threads: number }>("get_settings")
+      .then((x) => {
+        setLimit(x.speed_limit);
+        setHashThreads(x.hash_threads);
+      })
       .catch(() => {});
     reloadTransfers();
     reloadTrusted();
@@ -131,7 +154,7 @@ export default function App() {
     if (paths.length === 0) return;
     setTab("send");
     setSendErr("");
-    setHashing({ done: 0, total: 1 });
+    setHashing({ done: 0, total: 1, bytes_done: 0, bytes_total: 0 });
     try {
       const s = await invoke<Share>("prepare_send", { paths });
       setShares((x) => [s, ...x]);
@@ -149,11 +172,13 @@ export default function App() {
       if (!l) return;
       setTab("receive");
       setLink(l);
+      const token = ++reqToken.current;
       setChecking(true);
       setRecvErr("");
       setOffer(null);
       try {
         const o = await invoke<Offer>("fetch_offer", { link: l });
+        if (token !== reqToken.current) return; // пользователь отменил
         if (o.trusted && autoAccept) {
           await invoke("accept_offer", { id: o.id, destDir: null, trust: false });
           setLink("");
@@ -165,9 +190,9 @@ export default function App() {
           setTrust(false);
         }
       } catch (e) {
-        setRecvErr(String(e));
+        if (token === reqToken.current) setRecvErr(String(e));
       } finally {
-        setChecking(false);
+        if (token === reqToken.current) setChecking(false);
       }
     },
     [reloadTransfers]
@@ -175,8 +200,15 @@ export default function App() {
 
   async function acceptOffer() {
     if (!offer) return;
+    let dir = destDir;
+    if (askFolder) {
+      const p = await open({ directory: true, multiple: false, defaultPath: destDir, title: t("chooseFolder") });
+      if (typeof p !== "string") return; // отказался выбирать папку
+      dir = p;
+      setDestDir(p);
+    }
     try {
-      await invoke("accept_offer", { id: offer.id, destDir, trust });
+      await invoke("accept_offer", { id: offer.id, destDir: dir, trust });
       setOffer(null);
       setLink("");
       reloadTrusted();
@@ -236,7 +268,7 @@ export default function App() {
         return copy;
       });
     }).then((u) => unsubs.push(u));
-    listen<{ done: number; total: number }>("hash-progress", (e) =>
+    listen<{ done: number; total: number; bytes_done: number; bytes_total: number }>("hash-progress", (e) =>
       setHashing(e.payload.done >= e.payload.total ? null : e.payload)
     ).then((u) => unsubs.push(u));
     getCurrentWebview()
@@ -305,6 +337,10 @@ export default function App() {
     setLimit(bps);
     await invoke("set_speed_limit", { bytesPerSec: bps });
   }
+  async function changeHashThreads(n: number) {
+    setHashThreads(n);
+    await invoke("set_hash_threads", { n });
+  }
   async function removeTrusted(id: string) {
     await invoke("remove_trusted", { id });
     reloadTrusted();
@@ -365,9 +401,19 @@ export default function App() {
                 <strong>{t("hashing")}</strong>
                 <span>
                   {t("hashingSub")} · {hashing.done}/{hashing.total}
+                  {hashing.bytes_total > 0 && (
+                    <>
+                      {" "}
+                      · {fmtBytes(hashing.bytes_done)} / {fmtBytes(hashing.bytes_total)}
+                    </>
+                  )}
                 </span>
                 <div className="bar wide">
-                  <i style={{ width: `${(hashing.done / Math.max(1, hashing.total)) * 100}%` }} />
+                  {hashing.bytes_total > 0 ? (
+                    <i style={{ width: `${(hashing.bytes_done / hashing.bytes_total) * 100}%` }} />
+                  ) : (
+                    <i className="indet" />
+                  )}
                 </div>
               </div>
             ) : (
@@ -428,6 +474,28 @@ export default function App() {
                 {checking ? t("checking") : t("check")}
               </button>
             </div>
+            {checking && (
+              <div className="card">
+                <div className="name">
+                  {t("connectingSender")} {elapsed} {t("sec")}
+                </div>
+                <div className="bar">
+                  <i className="indet" />
+                </div>
+                {elapsed >= 12 && <div className="meta">{t("connectingHint")}</div>}
+                <div className="row">
+                  <button
+                    className="ghost"
+                    onClick={() => {
+                      reqToken.current++;
+                      setChecking(false);
+                    }}
+                  >
+                    {t("cancel")}
+                  </button>
+                </div>
+              </div>
+            )}
             {recvErr && <p className="err">{recvErr}</p>}
 
             {offer && (
@@ -506,8 +574,16 @@ export default function App() {
                     <span className={`pill ${x.status}`}>{stLabel(x.status)}</span>
                   </div>
                   <div className="meta">
-                    {t("from")} {x.sender_name} · {x.files_done}/{x.files} {t("files")}
+                    {t("from")} <b>{x.sender_name}</b> · {x.files_done}/{x.files} {t("files")}
                   </div>
+                  {x.status === "running" && x.current && (
+                    <div className="meta cur">
+                      {t("currentFile")}: {x.current}
+                    </div>
+                  )}
+                  {x.status === "running" && x.done_bytes === 0 && x.speed === 0 && (
+                    <div className="meta">{t("connectingSender")}</div>
+                  )}
                   <div className="bar">
                     <i style={{ width: `${x.status === "done" ? 100 : pct}%` }} />
                   </div>
@@ -578,6 +654,31 @@ export default function App() {
                     </button>
                   ))}
                 </div>
+              </div>
+            </div>
+
+            <div className="card">
+              <div className="name">{t("askFolder")}</div>
+              <div className="meta">{t("askFolderSub")}</div>
+              <div className="seg">
+                <button className={askFolder ? "on" : ""} onClick={() => setAskFolder(true)}>
+                  {t("on")}
+                </button>
+                <button className={!askFolder ? "on" : ""} onClick={() => setAskFolder(false)}>
+                  {t("off")}
+                </button>
+              </div>
+            </div>
+
+            <div className="card">
+              <div className="name">{t("hashThreads")}</div>
+              <div className="meta">{t("hashThreadsSub")}</div>
+              <div className="seg">
+                {[1, 2, 4, 8].map((n) => (
+                  <button key={n} className={hashThreads === n ? "on" : ""} onClick={() => changeHashThreads(n)}>
+                    {n}
+                  </button>
+                ))}
               </div>
             </div>
 

@@ -89,6 +89,7 @@ pub fn run() {
             transfer::remove_trusted,
             transfer::get_settings,
             transfer::set_speed_limit,
+            transfer::set_hash_threads,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Kometa");
